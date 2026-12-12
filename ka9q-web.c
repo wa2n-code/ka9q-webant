@@ -179,6 +179,7 @@ struct session {
   double spectrum_step;
   double shift; /* per-session post-detection audio frequency shift, Hz */
   unsigned long last_client_command_ms; /* monotonic ms of last local web client command (for reattach liveness) */
+  unsigned long startup_quiet_until_ms; /* suppress dummy init_control defaults until client sends initial F: (or timeout) */
   unsigned long last_filter_edge_command_ms;
   unsigned long spectrum_restart_quiet_until_ms; /* monitor cooldown until this ms */
   unsigned long last_spectrum_recv_ms; /* monotonic ms when last spectrum TLV received */
@@ -908,6 +909,7 @@ static onion_connection_status handle_ws_message(struct session *sp, char *tmp) 
           }
         }
         check_frequency(sp);
+        sp->startup_quiet_until_ms = 0;
         sp->last_client_command_ms = now_ms();
         control_set_frequency(sp,&tmp[2]);
         break;
@@ -2239,6 +2241,7 @@ int init_control(struct session *sp) {
   if(send(Ctl_fd, cmdbuffer, command_len, 0) != command_len){
     fprintf(stderr,"command send error: %s\n",strerror(errno));
   } else {
+    sp->startup_quiet_until_ms = sent_ms + 1000UL;
     pending_cmd_arm(sp, CMD_MODE, sent_tag, sent_ms, init_preset, NULL, false);
     usleep(CONTROL_USLEEP_US);
   }
@@ -4071,10 +4074,16 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
   /* Advance tag-confirmed command state and drive bounded UDP retries. */
   pending_cmd_process_all(sp, pkt_seq);
 
+  /* Suppress dummy init_control() 10 MHz / initial preset status until the
+     browser sends its initial F: (or the 1 s startup fallback expires). */
+  bool const startup_quiet = (sp->startup_quiet_until_ms != 0 && now_ms() < sp->startup_quiet_until_ms);
+  if (!startup_quiet)
+    sp->startup_quiet_until_ms = 0;
+
   /* A pending mode (PRESET) command can change preset, frequency (CW shift),
      shift, filter edges, sample rate, and filter2 on radiod; suppress stale
      pre-command status for affected parameters until its tag is confirmed. */
-  bool const mode_in_flight     = sp->pending_cmds[CMD_MODE].pending;
+  bool const mode_in_flight     = startup_quiet || sp->pending_cmds[CMD_MODE].pending;
   bool const freq_in_flight     = mode_in_flight || sp->pending_cmds[CMD_FREQ].pending;
   bool const shift_in_flight    = mode_in_flight || sp->pending_cmds[CMD_SHIFT].pending;
   bool const edges_in_flight    = mode_in_flight || sp->pending_cmds[CMD_EDGES].pending;
@@ -4127,7 +4136,7 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
                 sp->ssrc, backend_freq * 0.001, session_freq * 0.001);
       sp->frequency = (uint32_t)lround(backend_freq);
       char freq_msg[64];
-      snprintf(freq_msg, sizeof(freq_msg), "BFREQ_FORCE:%.3f", backend_freq);
+      snprintf(freq_msg, sizeof(freq_msg), "BFREQ:%.3f", backend_freq);
       send_ws_text_to_session(sp, freq_msg);
       sp->last_sent_backend_frequency = backend_freq;
     } else if (backend_changed) {
