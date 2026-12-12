@@ -102,9 +102,6 @@ const int NO_HOSTNAMES = 1;
 // no handlers in /usr/local/include??
 onion_handler *onion_handler_export_local_new(const char *localpath);
 
-// Global variable to mirror Channel.tune.freq for external use
-double current_backend_frequency = 0.0;
-
 int Ctl_fd = -1, Input_fd = -1, Status_fd = -1;
 pthread_mutex_t ctl_mutex;
 pthread_t ctrl_task;
@@ -167,7 +164,7 @@ struct session {
   unsigned long last_mode_command_ms;
   double bins_min_db;
   double bins_max_db;
-  int freq_mismatch_count; /* counts consecutive status cycles with freq mismatch */
+  double last_sent_backend_frequency; /* last BFREQ value sent to this session (Hz), or NAN */
   double spectrum_base;
   double spectrum_step;
   double shift; /* per-session post-detection audio frequency shift, Hz */
@@ -1847,6 +1844,7 @@ onion_connection_status home(void *data, onion_request * req,
           existing->ws_fd = wsfd;
         }
       } while(0);
+      existing->last_sent_backend_frequency = NAN;
       pthread_mutex_unlock(&session_mutex);
       /* Mark this session as having a recent client interaction so the
         server will not immediately adopt backend-reported presets on
@@ -1933,6 +1931,7 @@ onion_connection_status home(void *data, onion_request * req,
   sp->next=NULL;
   sp->previous=NULL;
   sp->shift = NAN;
+  sp->last_sent_backend_frequency = NAN;
 
   sp->bins_min_db = -120;
   sp->bins_max_db = 0;
@@ -3327,9 +3326,15 @@ void set_realtime(void){
 /* Forward declarations for helpers used by ctrl_thread (helpers defined later) */
 static ssize_t recv_status_packet(uint8_t *buffer, size_t buflen, uint32_t *out_ssrc);
 static void process_spectrum_packet(struct session *sp, uint8_t *buffer, int rx_length);
-static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_length, double *last_sent_backend_frequency);
+static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_length, uint64_t pkt_seq);
 static bool tlv_has_type(uint8_t const *buf, int len, enum status_type want);
-static bool tag_cache_seen(uint32_t tag, unsigned long since_ms);
+
+enum tag_status {
+  TAG_NOT_SEEN = 0,
+  TAG_SEEN_LATER, /* seen by status_reader_thread in a newer queued packet (seq > pkt_seq) */
+  TAG_CONFIRMED   /* seen in this packet or an earlier one (seq <= pkt_seq) */
+};
+static enum tag_status tag_cache_lookup(uint32_t tag, unsigned long since_ms, uint64_t pkt_seq);
 
 /* ---- BEGIN TAG CACHE / STATUS QUEUE ----
  * radiod always echoes COMMAND_TAG back in the status update generated for
@@ -3343,39 +3348,48 @@ static bool tag_cache_seen(uint32_t tag, unsigned long since_ms);
  * To fix this, a dedicated reader thread does nothing but recvfrom() and a
  * cheap tag-only scan of each packet, so it can keep up with the socket
  * regardless of how busy the rest of the pipeline is. Every tag it sees is
- * mirrored into a small ring buffer immediately. The full packet is then
- * handed off to ctrl_thread (now a consumer) for the existing processing. */
+ * mirrored into a small ring buffer immediately, tagged with a monotonic
+ * packet sequence number (`seq`) matching the entry enqueued for ctrl_thread.
+ * This lets ctrl_thread distinguish a tag already reached (`seq <= pkt_seq`)
+ * from one sitting in a newer queued packet (`seq > pkt_seq`), so an older
+ * queued packet never clears a pending command prematurely or triggers a
+ * spurious retry. */
 #define TAG_CACHE_SIZE 128
 struct tag_cache_entry {
   uint32_t tag;
   unsigned long seen_ms;
+  uint64_t seq;
   bool valid;
 };
 static struct tag_cache_entry tag_cache[TAG_CACHE_SIZE];
 static int tag_cache_idx = 0;
 static pthread_mutex_t tag_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-static void tag_cache_add(uint32_t tag, unsigned long seen_ms) {
+static void tag_cache_add(uint32_t tag, unsigned long seen_ms, uint64_t seq) {
   pthread_mutex_lock(&tag_cache_mutex);
   tag_cache[tag_cache_idx].tag = tag;
   tag_cache[tag_cache_idx].seen_ms = seen_ms;
+  tag_cache[tag_cache_idx].seq = seq;
   tag_cache[tag_cache_idx].valid = true;
   tag_cache_idx = (tag_cache_idx + 1) % TAG_CACHE_SIZE;
   pthread_mutex_unlock(&tag_cache_mutex);
 }
 
-/* Returns true if `tag` was mirrored at or after `since_ms`. */
-static bool tag_cache_seen(uint32_t tag, unsigned long since_ms) {
-  bool found = false;
+/* Check whether `tag` was mirrored at or after `since_ms` relative to `pkt_seq`. */
+static enum tag_status tag_cache_lookup(uint32_t tag, unsigned long since_ms, uint64_t pkt_seq) {
+  enum tag_status status = TAG_NOT_SEEN;
   pthread_mutex_lock(&tag_cache_mutex);
   for (int i = 0; i < TAG_CACHE_SIZE; i++) {
     if (tag_cache[i].valid && tag_cache[i].tag == tag && tag_cache[i].seen_ms >= since_ms) {
-      found = true;
-      break;
+      if (tag_cache[i].seq <= pkt_seq) {
+        status = TAG_CONFIRMED;
+        break;
+      }
+      status = TAG_SEEN_LATER;
     }
   }
   pthread_mutex_unlock(&tag_cache_mutex);
-  return found;
+  return status;
 }
 
 /* Cheap TLV scan for just COMMAND_TAG, mirroring the walk in decode_radio_status()
@@ -3418,6 +3432,7 @@ struct status_queue_entry {
   uint8_t buffer[PKTSIZE / sizeof(float)];
   int rx_length;
   uint32_t ssrc;
+  uint64_t seq;
 };
 static struct status_queue_entry status_queue[STATUS_QUEUE_SIZE];
 static int status_queue_head = 0; /* next slot to write */
@@ -3469,6 +3484,7 @@ multiple clients, supporting features like dynamic scaling, error correction, an
  * COMMAND_TAG radiod echoes back, even under load. */
 static void *status_reader_thread(void *arg)
 {
+  static uint64_t status_pkt_seq = 0;
   uint8_t buffer[PKTSIZE / sizeof(float)];
 
   while (1) {
@@ -3480,10 +3496,11 @@ static void *status_reader_thread(void *arg)
       continue;
     }
 
+    uint64_t pkt_seq = ++status_pkt_seq;
     if (rx_length > 2 && (enum pkt_type)buffer[0] == STATUS) {
       uint32_t tag;
       if (peek_command_tag(buffer + 1, (int)rx_length - 1, &tag))
-        tag_cache_add(tag, now_ms());
+        tag_cache_add(tag, now_ms(), pkt_seq);
     }
 
     pthread_mutex_lock(&status_queue_mutex);
@@ -3501,6 +3518,7 @@ static void *status_reader_thread(void *arg)
     memcpy(e->buffer, buffer, (size_t)rx_length);
     e->rx_length = (int)rx_length;
     e->ssrc = ssrc;
+    e->seq = pkt_seq;
     status_queue_head = (status_queue_head + 1) % STATUS_QUEUE_SIZE;
     status_queue_count++;
     pthread_cond_signal(&status_queue_cond);
@@ -3511,7 +3529,6 @@ static void *status_reader_thread(void *arg)
 
 void *ctrl_thread(void *arg)
 {
-  static double last_sent_backend_frequency = 0.0;
   uint8_t buffer[PKTSIZE / sizeof(float)];
 
   if (run_with_realtime)
@@ -3519,6 +3536,7 @@ void *ctrl_thread(void *arg)
 
   while (1) {
     uint32_t ssrc = 0;
+    uint64_t pkt_seq = 0;
     int rx_length;
 
     pthread_mutex_lock(&status_queue_mutex);
@@ -3527,6 +3545,7 @@ void *ctrl_thread(void *arg)
     struct status_queue_entry *e = &status_queue[status_queue_tail];
     rx_length = e->rx_length;
     ssrc = e->ssrc;
+    pkt_seq = e->seq;
     memcpy(buffer, e->buffer, (size_t)rx_length);
     status_queue_tail = (status_queue_tail + 1) % STATUS_QUEUE_SIZE;
     status_queue_count--;
@@ -3562,7 +3581,7 @@ void *ctrl_thread(void *arg)
         } else {
           if (debugSSRC)
             fprintf(stderr, "ctrl_thread: status packet ssrc=%u -> session ssrc=%u sp=%p\n", ssrc, sp->ssrc, (void *)sp);
-          process_status_packet(sp, buffer, (int)rx_length, &last_sent_backend_frequency);
+          process_status_packet(sp, buffer, (int)rx_length, pkt_seq);
           pthread_mutex_unlock(&session_mutex);
         }
       } else {
@@ -3977,12 +3996,12 @@ static void process_spectrum_packet(struct session *sp, uint8_t *buffer, int rx_
     5) Build a status RTP payload (baseband power, filter edges, optional description)
       and send it to the browser via `send_ws_binary_to_session()`.
   - Notes:
-    * `last_sent_backend_frequency` is used to avoid redundant BFREQ notifications.
+    * `sp->last_sent_backend_frequency` is used per session to avoid redundant BFREQ notifications.
     * The function relies on helper wrappers (send_ws_*) to perform websocket I/O
       with proper locking.
 */
 static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_length,
-                       double *last_sent_backend_frequency)
+                                  uint64_t pkt_seq)
 {
   uint8_t output_buffer[PKTSIZE];
   /* Detect whether this status packet contains an explicit SHIFT_FREQUENCY TLV */
@@ -3994,15 +4013,19 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
      Consult the tag cache (mirrored by status_reader_thread as soon as any status
      packet arrives) rather than only this session's just-decoded Channel.status.tag,
      since the confirming status packet may belong to a different session/ssrc and
-     the single shared Channel struct only reflects the most recently decoded one. */
+     the single shared Channel struct only reflects the most recently decoded one.
+     Compare against `pkt_seq` so an older queued packet never clears `pending`
+     prematurely or triggers a spurious retry while the confirming packet is already
+     queued ahead. */
   if (sp->mode_command_pending) {
-    if (tag_cache_seen(sp->pending_mode_tag, sp->mode_command_sent_ms)) {
+    enum tag_status st = tag_cache_lookup(sp->pending_mode_tag, sp->mode_command_sent_ms, pkt_seq);
+    if (st == TAG_CONFIRMED) {
       sp->mode_command_pending = false;
       sp->mode_command_retries = 0;
       if (debug_mode || debug_tag)
         fprintf(stderr, "SSRC %u: mode command tag %u confirmed\n",
                 sp->ssrc, sp->pending_mode_tag);
-    } else if (now_ms() - sp->mode_command_sent_ms >= MODE_COMMAND_TIMEOUT_MS) {
+    } else if (st == TAG_NOT_SEEN && now_ms() - sp->mode_command_sent_ms >= MODE_COMMAND_TIMEOUT_MS) {
       if (sp->mode_command_retries < MODE_COMMAND_MAX_RETRIES) {
         sp->mode_command_retries++;
         if (debug_mode || debug_tag)
@@ -4037,13 +4060,14 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
   }
 
   if (sp->frequency_command_pending) {
-    if (tag_cache_seen(sp->pending_frequency_tag, sp->frequency_command_sent_ms)) {
+    enum tag_status st = tag_cache_lookup(sp->pending_frequency_tag, sp->frequency_command_sent_ms, pkt_seq);
+    if (st == TAG_CONFIRMED) {
       sp->frequency_command_pending = false;
       sp->frequency_command_retries = 0;
       if (debug_tag)
         fprintf(stderr, "SSRC %u: frequency command tag %u confirmed\n",
                 sp->ssrc, sp->pending_frequency_tag);
-    } else if (now_ms() - sp->frequency_command_sent_ms >= TAG_COMMAND_TIMEOUT_MS) {
+    } else if (st == TAG_NOT_SEEN && now_ms() - sp->frequency_command_sent_ms >= TAG_COMMAND_TIMEOUT_MS) {
       if (sp->frequency_command_retries < FREQUENCY_COMMAND_MAX_RETRIES) {
         char freq_msg[64];
         sp->frequency_command_retries++;
@@ -4100,7 +4124,7 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
             char freq_msg[64];
             snprintf(freq_msg, sizeof(freq_msg), "BFREQ:%.3f", Channel.tune.freq);
             send_ws_text_to_session(sp, freq_msg);
-            *last_sent_backend_frequency = Channel.tune.freq;
+            sp->last_sent_backend_frequency = Channel.tune.freq;
             sp->left_cw_pending = 0;
           }
         }
@@ -4125,9 +4149,8 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
             char freq_msg[64];
             snprintf(freq_msg, sizeof(freq_msg), "BFREQ:%.3f", Channel.tune.freq);
             send_ws_text_to_session(sp, freq_msg);
-            *last_sent_backend_frequency = Channel.tune.freq;
+            sp->last_sent_backend_frequency = Channel.tune.freq;
             sp->cw_flip_pending = 0;
-            sp->freq_mismatch_count = 0;
           } else if (now - sp->cw_flip_time_ms > 5000UL) {
             /* timeout window expired */
             sp->cw_flip_pending = 0;
@@ -4150,38 +4173,27 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
      causing repeated notifications or false mismatch detection. */
   {
     const double FREQ_EPS_HZ = 0.5; /* 0.5 Hz tolerance */
-    bool backend_changed = isnan(*last_sent_backend_frequency) ||
-                           (fabs(*last_sent_backend_frequency - Channel.tune.freq) > FREQ_EPS_HZ);
-      if (backend_changed) {
+    bool backend_changed = isnan(sp->last_sent_backend_frequency) ||
+                           (fabs(sp->last_sent_backend_frequency - Channel.tune.freq) > FREQ_EPS_HZ);
+    if (backend_changed) {
       /* Always notify client of backend frequency changes; server state is authoritative. */
-      current_backend_frequency = Channel.tune.freq;
       char freq_msg[64];
-      snprintf(freq_msg, sizeof(freq_msg), "BFREQ:%.3f", current_backend_frequency);
+      snprintf(freq_msg, sizeof(freq_msg), "BFREQ:%.3f", Channel.tune.freq);
       send_ws_text_to_session(sp, freq_msg);
-      *last_sent_backend_frequency = Channel.tune.freq;
+      sp->last_sent_backend_frequency = Channel.tune.freq;
     }
   }
 
-  /* Frequency mismatch handling (adopt/resend logic) with tolerant comparison */
+  /* Frequency adoption handling with tolerant comparison.
+     UDP command reliability is handled by tag-confirmed retries above; we do not
+     resend sp->frequency on mismatch so we never fight external control updates. */
   {
-    const int MAX_FREQ_MISMATCH = 5;
     const double FREQ_EPS_HZ = 0.5; /* same tolerance used above */
     double backend_freq = Channel.tune.freq;
     double session_freq = (double)sp->frequency;
     double diff = fabs(backend_freq - session_freq);
 
-    if (diff <= FREQ_EPS_HZ) {
-      /* Considered matched */
-      if (sp->freq_mismatch_count != 0) {
-        int prev_count = sp->freq_mismatch_count;
-        if (verbose && debug_send) {
-          unsigned long elapsed_ms = poll_start_ms ? (now_ms() - poll_start_ms) : 0UL;
-          fprintf(stderr, "%s: +%lums: SSRC %u: frequency mismatch satisfied: session %.3f kHz vs backend %.3f kHz (cleared after %d mismatches)\n",
-                  __FUNCTION__, elapsed_ms, sp->ssrc, 0.001 * sp->frequency, 0.001 * Channel.tune.freq, prev_count);
-        }
-        sp->freq_mismatch_count = 0;
-      }
-    } else {
+    if (diff > FREQ_EPS_HZ) {
       /* Special-case: in CWU or CWL mode the backend reports the carrier
          moved by the CW shift; if the frequency difference equals the
          per-session `shift`, adopt immediately regardless of
@@ -4199,8 +4211,7 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
         char freq_msg[64];
         snprintf(freq_msg, sizeof(freq_msg), "BFREQ:%.3f", Channel.tune.freq);
         send_ws_text_to_session(sp, freq_msg);
-        *last_sent_backend_frequency = Channel.tune.freq;
-        sp->freq_mismatch_count = 0;
+        sp->last_sent_backend_frequency = Channel.tune.freq;
       } else {
         const unsigned long CLIENT_CMD_WINDOW_MS = 5000UL;
         unsigned long now = now_ms();
@@ -4219,31 +4230,8 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
           snprintf(freq_msg, sizeof(freq_msg), "BFREQ_FORCE:%.3f", Channel.tune.freq);
           send_ws_text_to_session(sp, freq_msg);
           /* Keep last_sent_backend_frequency in sync when we actually notify */
-          *last_sent_backend_frequency = Channel.tune.freq;
-          sp->freq_mismatch_count = 0;
+          sp->last_sent_backend_frequency = Channel.tune.freq;
           sp->last_client_command_ms = 0;
-        } else {
-          sp->freq_mismatch_count++;
-          if(verbose && debug_send) {
-            unsigned long elapsed_ms = poll_start_ms ? (now_ms() - poll_start_ms) : 0UL;
-            fprintf(stderr, "%s: +%lums: SSRC %u: frequency mismatch: session %.3f kHz vs backend %.3f kHz (diff=%.3f Hz, mismatch count %d/%d)\n",
-              __FUNCTION__, elapsed_ms, sp->ssrc, 0.001 * sp->frequency, 0.001 * Channel.tune.freq, diff, sp->freq_mismatch_count, MAX_FREQ_MISMATCH);
-          }
-          if (sp->freq_mismatch_count >= MAX_FREQ_MISMATCH && !sp->frequency_command_pending) {
-            /* After repeated mismatches reassert our requested frequency by
-               resending it to the backend rather than adopting the polled value. */
-            if (verbose && debug_send) {
-              unsigned long elapsed_ms = poll_start_ms ? (now_ms() - poll_start_ms) : 0UL;
-              fprintf(stderr, "%s: +%lums: SSRC %u: resending requested freq %.3f kHz after %d mismatches\n",
-                      __FUNCTION__, elapsed_ms, sp->ssrc, sp->frequency * 0.001, MAX_FREQ_MISMATCH);
-            }
-            {
-              char freq_msg[64];
-              snprintf(freq_msg, sizeof(freq_msg), "%.3f", sp->frequency * 0.001);
-              control_set_frequency(sp, freq_msg);
-            }
-            sp->freq_mismatch_count = 0;
-          }
         }
       }
     }
