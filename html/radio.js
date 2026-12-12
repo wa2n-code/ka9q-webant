@@ -12,53 +12,6 @@
       let _lastWsMsgTs = 0;
       let _wsHeartbeatWatchdog = null;
       const WS_HEARTBEAT_TIMEOUT_MS = 3000; // force reconnect if no messages for 3s
-      // Client identifier and per-client sequence for reliable client->server control acks
-      // Backend must be updated to accept wrapped messages in the form:
-      //   C:<clientId>:<seq>:<payload>
-      // and to emit ack messages like:
-      //   ACK:<clientId>:<seq>
-      // This allows the client to avoid "parroting" server-driven updates
-      // and provides deterministic pending/ack handling.
-      let clientId = null;
-      try {
-        clientId = (window.localStorage && localStorage.getItem('ka9q_client_id')) || null;
-      } catch (e) { clientId = null; }
-      if (!clientId) {
-        clientId = ('c' + Math.random().toString(36).slice(2,10));
-        try { if (window.localStorage) localStorage.setItem('ka9q_client_id', clientId); } catch (e) {}
-      }
-      let _localSeq = 0;
-      function nextSeq() { _localSeq = (_localSeq + 1) >>> 0; return _localSeq; }
-      const _pendingAcks = new Map(); // seq -> { type, rawMsg, sentAt, retries }
-      const ACK_TIMEOUT_MS = 1000;
-      const ACK_MAX_RETRIES = 2;
-      function wrapControlMessage(cid, seq, raw) { return 'C:' + cid + ':' + seq.toString() + ':' + raw; }
-      function scheduleAckCheck(seq) {
-        try {
-          setTimeout(() => {
-            try {
-              const entry = _pendingAcks.get(seq);
-              if (!entry) return;
-              if (entry.retries >= ACK_MAX_RETRIES) {
-                console.warn('[radio.js] ack not received for seq', seq, 'giving up');
-                _pendingAcks.delete(seq);
-                return;
-              }
-              // attempt resend if websocket open
-              if (ws && ws.readyState === WebSocket.OPEN) {
-                try {
-                  const wrapped = wrapControlMessage(clientId, seq, entry.rawMsg);
-                  ws.send(wrapped);
-                  entry.retries += 1;
-                  entry.sentAt = Date.now();
-                  _pendingAcks.set(seq, entry);
-                  scheduleAckCheck(seq);
-                } catch (e) { console.warn('[radio.js] resend failed for seq', seq, e); }
-              }
-            } catch (e) { /* ignore */ }
-          }, ACK_TIMEOUT_MS);
-        } catch (e) {}
-      }
       // QuickBW debug overlay state
       let cwDebug = { lastSent: null, lastAck: null, wsState: -1 };
       // Simple in-file flag to enable/disable the on-screen debug overlay (non-persistent)
@@ -90,8 +43,22 @@
 
       // Variable to store the actual backend frequency as reported by the server
       var backendFrequencyHz = 0;
+      var backendFreqSeen = false;
       // Server-provided post-detection audio/CW shift (Hz)
       var shiftHz = 0;
+      var backendShiftSeen = false;
+
+      // Decode a ka9q-radio status.c big-endian leading-zero-suppressed IEEE-754 double TLV.
+      function decodeTlvDouble(view, offset, len) {
+        if (len === 0) return 0.0;
+        const buf = new ArrayBuffer(8);
+        const u8 = new Uint8Array(buf);
+        const pad = Math.max(0, 8 - len);
+        for (let k = 0; k < len && (pad + k) < 8; k++) {
+          u8[pad + k] = view.getUint8(offset + k);
+        }
+        return new DataView(buf).getFloat64(0, false);
+      }
 
       function createCWDebugOverlay() {
         try {
@@ -147,6 +114,10 @@
           timers:   new Map()    // type -> timer id
         };
 
+        window.resetControlState = function() {
+          _controlState.lastMsg.clear();
+        };
+
         function _flushControl(type) {
           const queue = _controlState.pending.get(type);
           if (!queue || queue.length === 0) return;
@@ -169,36 +140,32 @@
           if (queue.length === 0) _controlState.pending.delete(type);
           else _controlState.pending.set(type, queue);
           const rawMsg = item.msg;
-          const seq = item.seq || nextSeq();
 
-          // If the pending message matches the most recently-sent message, skip
+          // If the pending drag/coalesced message matches the most recently-sent message, skip
           try {
-            const lastMsg = _controlState.lastMsg.get(type);
-            if (lastMsg && lastMsg === rawMsg) {
-              // schedule next queued send if any
-              if (_controlState.pending.has(type) && !_controlState.timers.has(type)) {
-                _controlState.timers.set(type, setTimeout(() => _flushControl(type), minGlobalIntervalMs));
+            if (type === 'freq' || type === 'edges') {
+              const lastMsg = _controlState.lastMsg.get(type);
+              if (lastMsg && lastMsg === rawMsg) {
+                if (_controlState.pending.has(type) && !_controlState.timers.has(type)) {
+                  _controlState.timers.set(type, setTimeout(() => _flushControl(type), minGlobalIntervalMs));
+                }
+                return;
               }
-              return;
             }
           } catch (e) {}
 
           if (ws && ws.readyState === WebSocket.OPEN) {
             try {
-              const wrapped = wrapControlMessage(clientId, seq, rawMsg);
-              ws.send(wrapped);
-              // record last message string (raw)
+              ws.send(rawMsg);
               try { _controlState.lastMsg.set(type, rawMsg); } catch (e) {}
               const sentAt = Date.now();
               _controlState.lastSend.set(type, sentAt);
               lastGlobalSend = sentAt;
-              // register pending ack for this seq (skip for interactive freq sends)
-              try { if (type !== 'freq') { _pendingAcks.set(seq, { type: type, rawMsg: rawMsg, sentAt: sentAt, retries: 0 }); scheduleAckCheck(seq); } } catch (e) {}
             } catch (e) {
               console.warn('sendControl flush failed for', type, e);
               // requeue at front and retry later
               const q = _controlState.pending.get(type) || [];
-              q.unshift({ msg: rawMsg, when: Date.now(), seq: seq });
+              q.unshift({ msg: rawMsg, when: Date.now() });
               _controlState.pending.set(type, q);
               if (!_controlState.timers.has(type)) {
                 _controlState.timers.set(type, setTimeout(() => _flushControl(type), DEFAULT_CONTROL_MIN_MS));
@@ -218,8 +185,6 @@
         window.sendControl = function sendControl(type, msg/*, minIntervalMs - ignored, use global */) {
           // Per-type minInterval is deprecated; use global spacing instead
           const minIntervalMs = minGlobalIntervalMs;
-          // assign sequence and capture the final raw message for dedupe/ack handling
-          const seq = (typeof nextSeq === 'function') ? nextSeq() : 0;
           const rawMsg = msg;
           const now = Date.now();
           const sinceGlobal = now - (lastGlobalSend || 0);
@@ -227,13 +192,10 @@
             // immediate send
             if (ws && ws.readyState === WebSocket.OPEN) {
               try {
-                  const wrapped = wrapControlMessage(clientId, seq, rawMsg);
-                  ws.send(wrapped);
+                  ws.send(rawMsg);
                   try { _controlState.lastMsg.set(type, rawMsg); } catch (e) {}
                   _controlState.lastSend.set(type, now);
                   lastGlobalSend = now;
-                  // register pending ack and schedule check (skip for interactive freq sends)
-                  try { if (type !== 'freq') { _pendingAcks.set(seq, { type: type, rawMsg: rawMsg, sentAt: now, retries: 0 }); scheduleAckCheck(seq); } } catch (e) {}
                   // If there are queued items for this type, handle scheduling.
                   try {
                     const q = _controlState.pending.get(type);
@@ -261,9 +223,9 @@
               let q = _controlState.pending.get(type) || [];
               if (type === 'freq' || type === 'edges') {
                 // For frequency and filter-edge changes, only keep the most recent queued value
-                q = [{ msg: rawMsg, when: now, seq: seq }];
+                q = [{ msg: rawMsg, when: now }];
               } else {
-                q.push({ msg: rawMsg, when: now, seq: seq });
+                q.push({ msg: rawMsg, when: now });
               }
               _controlState.pending.set(type, q);
               
@@ -278,9 +240,9 @@
           try {
             let q = _controlState.pending.get(type) || [];
             if (type === 'freq' || type === 'edges') {
-              q = [{ msg: rawMsg, when: now, seq: seq }];
+              q = [{ msg: rawMsg, when: now }];
             } else {
-              q.push({ msg: rawMsg, when: now, seq: seq });
+              q.push({ msg: rawMsg, when: now });
             }
             _controlState.pending.set(type, q);
             if (!_controlState.timers.has(type)) {
@@ -812,6 +774,9 @@ function sendFilter2(idx) {
         // get the SSRC
         _lastWsMsgTs = Date.now();
         _lastWsOpenTs = Date.now();
+        backendFreqSeen = false;
+        backendShiftSeen = false;
+        try { if (typeof resetControlState === 'function') resetControlState(); } catch (e) {}
         if (ws && ws.readyState === WebSocket.OPEN) {
           /* Always force a known spectrum state on connect.
              1) Stop first to clear any stale server-side spectrum flags.
@@ -1262,38 +1227,6 @@ function sendFilter2(idx) {
             }
           } catch (e) {}
           let args=temp.split(":");
-          // Handle server ACKs for clientId/seq protocol: ACK:<clientId>:<seq>
-          try {
-            if (args[0] === 'ACK' && args.length > 2) {
-              const ackCid = args[1];
-              const ackSeq = parseInt(args[2], 10);
-              if (ackCid === clientId && Number.isFinite(ackSeq)) {
-                try {
-                  const pend = _pendingAcks.get(ackSeq);
-                  if (pend) {
-                    _pendingAcks.delete(ackSeq);
-                    // update CW debug ack info for edges if available
-                    try {
-                      if (pend.type === 'edges') {
-                        const parts = (pend.rawMsg || '').split(':');
-                        if (parts.length >= 3) {
-                          const low = Math.round(Number(parts[1]) || 0);
-                          const high = Math.round(Number(parts[2]) || 0);
-                          cwDebug.lastAck = { low: low, high: high, time: Date.now() };
-                        }
-                      } else {
-                        cwDebug.lastAck = { low: null, high: null, time: Date.now() };
-                      }
-                      cwDebug.wsState = (ws && ws.readyState) || -1;
-                      updateCWDebugOverlay();
-                    } catch (e) {}
-                  }
-                } catch (e) {}
-              }
-              // ACK handled; return early
-              return;
-            }
-          } catch (e) {}
           if(args[0]=='S') { // get our ssrc
             ssrc=parseInt(args[1]);
             if (initialAudioStartPending && Number.isFinite(ssrc)) {
@@ -1303,47 +1236,6 @@ function sendFilter2(idx) {
                 audio_start_stop().catch(error => console.error('Automatic audio startup failed:', error));
               }
             }
-          }
-          // BFREQ: authoritative server-sent backend frequency in Hz (e.g., "BFREQ:470000.000")
-          if (args[0] === 'BFREQ' && args.length > 1) {
-            const f_raw = parseFloat(args[1]);
-            if (Number.isFinite(f_raw)) {
-              const hz = Math.round(f_raw);
-              backendFrequencyHz = hz;
-              frequencyHz = hz;
-              applyFrequencyFromServer(hz);
-            }
-            return;
-          }
-
-          // SHIFT: server-sent per-session post-detection audio shift in Hz (e.g., "SHIFT:123.000")
-          if (args[0] === 'SHIFT' && args.length > 1) {
-            const s_raw = parseFloat(args[1]);
-            if (Number.isFinite(s_raw)) {
-              const changed = (typeof shiftHz !== 'number') || (Math.abs(shiftHz - s_raw) > 0.0001);
-              shiftHz = s_raw;
-              try {
-                const si = document.getElementById('shiftInput');
-                if (si && document.activeElement !== si) {
-                  si.value = shiftHz.toFixed(0);
-                }
-              } catch (e) { /* ignore UI set errors */ }
-              try {
-                if (changed) updateCWMarker();
-              } catch (e) { console.debug('[radio.js] updateCWMarker failed', e); }
-            } else {
-              console.debug('[radio.js] SHIFT parseFloat returned NaN for', args[1]);
-            }
-            return;
-          }
-          // Mode change from server (e.g., "M:usb") - apply to UI only without echoing back
-          if (args[0] === 'M' && args.length > 1) {
-            try {
-              const modeVal = (args[1] || '').toLowerCase();
-              console.info('[radio.js] server mode message:', modeVal);
-              applyModeUI(modeVal);
-            } catch (e) { console.debug('[radio.js] server mode handler failed', e); }
-            return;
           }
         } else if(evt.data instanceof ArrayBuffer) {
           var data = evt.data;
@@ -1412,7 +1304,7 @@ function sendFilter2(idx) {
 
 
               // Skip 4-byte session frequency field in 0x7F header; authoritative
-              // tuned frequency updates arrive exclusively via BFREQ: messages.
+              // tuned frequency updates arrive via 0x7E RADIO_FREQUENCY TLVs.
               i = i + 4;
               n = view.getUint32(i);
               i=i+4;
@@ -1524,9 +1416,13 @@ function sendFilter2(idx) {
             update_stats();
             break;
             case 0x7E: // Channel Data
-              while(i<data.byteLength) {
-                var v=view.getInt8(i++);
-                var l=view.getInt8(i++);
+              let statusPreset = null;
+              let statusFreqHz = null;
+              let statusShiftHz = null;
+              while(i + 2 <= data.byteLength) {
+                var v = view.getUint8(i++);
+                var l = view.getUint8(i++);
+                if (i + l > data.byteLength) break;
                 switch(v) {
                 case 4: // DESCRIPTION
                   dataBuffer = evt.data.slice(i,i+l);
@@ -1543,6 +1439,26 @@ function sendFilter2(idx) {
                   }
                   document.title = page_title;
                   i=i+l;
+                  break;
+                case 33: // RADIO_FREQUENCY (big-endian IEEE-754 double, Hz)
+                  {
+                    const f_raw = decodeTlvDouble(view, i, l);
+                    if (Number.isFinite(f_raw)) statusFreqHz = Math.round(f_raw);
+                  }
+                  i += l;
+                  break;
+                case 36: // SHIFT_FREQUENCY (big-endian IEEE-754 double, Hz)
+                  {
+                    const s_raw = decodeTlvDouble(view, i, l);
+                    if (Number.isFinite(s_raw)) statusShiftHz = s_raw;
+                  }
+                  i += l;
+                  break;
+                case 85: // PRESET (UTF-8 string)
+                  if (l > 0) {
+                    statusPreset = new TextDecoder("utf-8").decode(new Uint8Array(evt.data.slice(i, i + l))).toLowerCase();
+                  }
+                  i += l;
                   break;
                 case 39: // LOW_EDGE
                     dataBuffer = evt.data.slice(i,i+l);
@@ -1680,6 +1596,37 @@ function sendFilter2(idx) {
                   default:
                     i += l; // skip unknown TLV fields
                     break;
+                }
+              }
+              // Apply authoritative mode -> shift -> frequency in order so
+              // updateCWMarker() sees a consistent triple from the same packet.
+              if (statusPreset !== null) {
+                try {
+                  const modeEl = document.getElementById('mode');
+                  if (modeEl && (modeEl.value || '').toLowerCase() !== statusPreset) {
+                    applyModeUI(statusPreset);
+                  }
+                } catch (e) { console.debug('[radio.js] 0x7E PRESET apply failed', e); }
+              }
+              if (statusShiftHz !== null) {
+                const shiftChanged = !backendShiftSeen || Math.abs(shiftHz - statusShiftHz) > 0.0001;
+                shiftHz = statusShiftHz;
+                backendShiftSeen = true;
+                if (shiftChanged) {
+                  try {
+                    const si = document.getElementById('shiftInput');
+                    if (si && document.activeElement !== si) si.value = shiftHz.toFixed(0);
+                  } catch (e) {}
+                  try { updateCWMarker(); } catch (e) {}
+                }
+              }
+              if (statusFreqHz !== null) {
+                const freqChanged = !backendFreqSeen || backendFrequencyHz !== statusFreqHz;
+                backendFrequencyHz = statusFreqHz;
+                frequencyHz = statusFreqHz;
+                backendFreqSeen = true;
+                if (freqChanged) {
+                  applyFrequencyFromServer(statusFreqHz);
                 }
               }
               // Update status display from status packet (runs even when spectrum is paused)

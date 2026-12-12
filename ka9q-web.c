@@ -174,7 +174,6 @@ struct session {
   struct pending_cmd pending_cmds[CMD_COUNT];
   double bins_min_db;
   double bins_max_db;
-  double last_sent_backend_frequency; /* last BFREQ value sent to this session (Hz), or NAN */
   double spectrum_base;
   double spectrum_step;
   double shift; /* per-session post-detection audio frequency shift, Hz */
@@ -979,27 +978,6 @@ static onion_connection_status handle_ws_message(struct session *sp, char *tmp) 
             zoom_to(sp,zoom_level);
             pthread_mutex_unlock(&sp->spectrum_mutex);
             check_frequency(sp);
-          }
-        }
-        break;
-      case 'C':
-      case 'c':
-        {
-          /* Expect format: C:<clientId>:<seq>:<payload...> */
-          char *client = strtok_r(NULL, ":", &saveptr);
-          char *seq = strtok_r(NULL, ":", &saveptr);
-          char *payload = saveptr; /* rest of string */
-          if (client != NULL && seq != NULL && payload != NULL && *payload != '\0') {
-            /* Process the inner payload as a separate message (use a copy to avoid tokenizer conflicts) */
-            char *payload_copy = strdup(payload);
-            if (payload_copy) {
-              handle_ws_message(sp, payload_copy);
-              free(payload_copy);
-            }
-            /* Send ACK back to the originating websocket */
-            char ackbuf[256];
-            snprintf(ackbuf, sizeof(ackbuf), "ACK:%s:%s", client, seq);
-            send_ws_text_to_session(sp, ackbuf);
           }
         }
         break;
@@ -1814,7 +1792,6 @@ onion_connection_status home(void *data, onion_request * req,
           existing->ws_fd = wsfd;
         }
       } while(0);
-      existing->last_sent_backend_frequency = NAN;
       existing->last_client_command_ms = now_ms();
       pthread_mutex_unlock(&session_mutex);
       fprintf(stderr, "%s: reattaching websocket ws=%p to existing SSRC=%u client=%s\n", __FUNCTION__, (void *)ws, existing->ssrc, existing->client);
@@ -1893,7 +1870,6 @@ onion_connection_status home(void *data, onion_request * req,
   sp->next=NULL;
   sp->previous=NULL;
   sp->shift = NAN;
-  sp->last_sent_backend_frequency = NAN;
 
   sp->bins_min_db = -120;
   sp->bins_max_db = 0;
@@ -4067,8 +4043,12 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
                                   uint64_t pkt_seq)
 {
   uint8_t output_buffer[PKTSIZE];
-  /* Detect whether this status packet contains an explicit SHIFT_FREQUENCY TLV */
+  /* Detect whether this status packet contains an explicit SHIFT_FREQUENCY TLV,
+     and clear per-packet fields on shared `Channel` so omitted TLVs never leak
+     across sessions. */
   bool have_shift = tlv_has_type(buffer + 1, rx_length - 1, SHIFT_FREQUENCY);
+  Channel.preset[0] = '\0';
+  Channel.tune.freq = NAN;
   decode_radio_status(&Frontend, &Channel, buffer + 1, rx_length - 1);
 
   /* Advance tag-confirmed command state and drive bounded UDP retries. */
@@ -4090,28 +4070,19 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
   bool const samprate_in_flight = mode_in_flight || sp->pending_cmds[CMD_SAMPRATE].pending;
   bool const filter2_in_flight  = mode_in_flight || sp->pending_cmds[CMD_FILTER2].pending;
 
-  /* Mirror authoritative backend preset once any local mode command has settled.
-     A missing/empty PRESET (legacy nopreset radiod) remains unknown and is ignored. */
+  /* Keep session state synced with authoritative backend status once settled. */
   if (!mode_in_flight && Channel.preset[0] != '\0'
       && strcasecmp(sp->requested_preset, Channel.preset) != 0) {
     strlcpy(sp->requested_preset, Channel.preset, sizeof(sp->requested_preset));
     if (debug_tag || debug_mode)
       fprintf(stderr, "SSRC %u: adopting backend mode '%s'\n", sp->ssrc, Channel.preset);
-    char mode_msg[sizeof(Channel.preset) + 3];
-    snprintf(mode_msg, sizeof(mode_msg), "M:%s", Channel.preset);
-    send_ws_text_to_session(sp, mode_msg);
   }
 
-  /* Mirror authoritative backend post-detection shift once settled. */
-  if (have_shift && !shift_in_flight) {
-    double new_shift = Channel.tune.shift;
-    if (isnan(sp->shift) || sp->shift != new_shift) {
-      sp->shift = new_shift;
+  if (have_shift && !shift_in_flight && isfinite(Channel.tune.shift)) {
+    if (isnan(sp->shift) || sp->shift != Channel.tune.shift) {
+      sp->shift = Channel.tune.shift;
       if (verbose)
-        fprintf(stderr, "SSRC %u: received shift %.6f Hz\n", sp->ssrc, new_shift);
-      char shift_msg[64];
-      snprintf(shift_msg, sizeof(shift_msg), "SHIFT:%.3f", new_shift);
-      send_ws_text_to_session(sp, shift_msg);
+        fprintf(stderr, "SSRC %u: received shift %.6f Hz\n", sp->ssrc, sp->shift);
     }
   }
 
@@ -4119,31 +4090,13 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
   if (0 == extract_noise(&n0, buffer + 1, rx_length - 1, sp))
     sp->noise_density_audio = n0;
 
-  /* Mirror authoritative backend tuned frequency once local mode/frequency
-     commands have settled. Covers local confirmations, radiod CW carrier
-     shifts, and external `control` tunes uniformly without grace timers. */
   if (!freq_in_flight && isfinite(Channel.tune.freq)) {
     const double FREQ_EPS_HZ = 0.5;
-    double backend_freq = Channel.tune.freq;
-    double session_freq = (double)sp->frequency;
-    bool session_differs = fabs(backend_freq - session_freq) > FREQ_EPS_HZ;
-    bool backend_changed = isnan(sp->last_sent_backend_frequency)
-                        || fabs(sp->last_sent_backend_frequency - backend_freq) > FREQ_EPS_HZ;
-
-    if (session_differs) {
+    if (fabs(Channel.tune.freq - (double)sp->frequency) > FREQ_EPS_HZ) {
       if (verbose || debug_tag)
         fprintf(stderr, "SSRC %u: adopting backend freq %.3f kHz (was %.3f kHz)\n",
-                sp->ssrc, backend_freq * 0.001, session_freq * 0.001);
-      sp->frequency = (uint32_t)lround(backend_freq);
-      char freq_msg[64];
-      snprintf(freq_msg, sizeof(freq_msg), "BFREQ:%.3f", backend_freq);
-      send_ws_text_to_session(sp, freq_msg);
-      sp->last_sent_backend_frequency = backend_freq;
-    } else if (backend_changed) {
-      char freq_msg[64];
-      snprintf(freq_msg, sizeof(freq_msg), "BFREQ:%.3f", backend_freq);
-      send_ws_text_to_session(sp, freq_msg);
-      sp->last_sent_backend_frequency = backend_freq;
+                sp->ssrc, Channel.tune.freq * 0.001, sp->frequency * 0.001);
+      sp->frequency = (uint32_t)lround(Channel.tune.freq);
     }
   }
 
@@ -4161,6 +4114,12 @@ static void process_status_packet(struct session *sp, uint8_t *buffer, int rx_le
   rtp.seq = rtp_seq++;
   uint8_t *bp = (uint8_t *)hton_rtp((char *)output_buffer, &rtp);
   encode_float(&bp, BASEBAND_POWER, Channel.sig.bb_power);
+  if (!freq_in_flight && isfinite(Channel.tune.freq))
+    encode_double(&bp, RADIO_FREQUENCY, Channel.tune.freq);
+  if (have_shift && !shift_in_flight && isfinite(Channel.tune.shift))
+    encode_double(&bp, SHIFT_FREQUENCY, Channel.tune.shift);
+  if (!mode_in_flight && Channel.preset[0] != '\0')
+    encode_string(&bp, PRESET, Channel.preset, strlen(Channel.preset));
   if (!edges_in_flight) {
     encode_float(&bp, LOW_EDGE, Channel.filter.min_IF);
     encode_float(&bp, HIGH_EDGE, Channel.filter.max_IF);
